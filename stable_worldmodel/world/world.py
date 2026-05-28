@@ -173,6 +173,7 @@ class World:
         goal_offset: int | None = None,
         eval_budget: int | None = None,
         callables: list[dict] | None = None,
+        compute_prediction_mse: bool = False,
     ) -> dict:
         """Run the attached policy and return aggregated metrics.
 
@@ -209,10 +210,17 @@ class World:
                 'in_dataset': bool}}}``; if ``in_dataset`` is True, the
                 ``value`` names a key in the sliced dataset state and the
                 per-env value is deep-copied in.
+            compute_prediction_mse: If True, also compute autoregressive
+                embedding MSE using the same dataset. Only applicable in
+                dataset-driven mode. Results are added under the
+                ``'prediction_mse'`` key. For standalone MSE evaluation
+                call :meth:`evaluate_prediction_mse` directly.
 
         Returns:
             A dict with ``'success_rate'`` (percent), ``'episode_successes'``
             (per-episode bool/uint array), and ``'seeds'`` used for reset.
+            If ``compute_prediction_mse=True``, also contains
+            ``'prediction_mse'``.
         """
         if dataset is not None:
             mode = reset_mode or 'wait'
@@ -225,9 +233,199 @@ class World:
                 callables,
                 video,
                 mode,
+                compute_prediction_mse=compute_prediction_mse,
             )
         mode = reset_mode or 'auto'
         return self._evaluate(episodes, seed, options, video, mode)
+
+    def evaluate_prediction_mse(self, dataset: Any) -> dict:
+        """Evaluate autoregressive embedding MSE from a dataset.
+
+        Uses ``self.policy`` as the world model over all episodes. Context
+        window size and image resize target are inferred from the model.
+        Prediction horizon spans the full episode (context to episode end).
+
+        The dataset must be a ``swm.data`` reader loaded with the desired
+        frameskip. MSE preprocessing transforms are applied automatically.
+
+        Args:
+            dataset: Loaded ``swm.data`` dataset object (e.g. from
+                ``swm.data.load_dataset(...)``).
+
+        Returns:
+            A dict with keys ``mean``, ``std``, ``min``, ``max``,
+            ``steps``, ``all_mse``, ``n_context``, ``n_pred_steps``,
+            and ``n_episodes``.
+        """
+        return self._compute_prediction_mse(dataset)
+
+    def _compute_prediction_mse(
+        self,
+        dataset: Any,
+        episodes_idx: list[int] | None = None,
+        start_steps: list[int] | None = None,
+    ) -> dict:
+        """Autoregressive embedding MSE using ``self.policy`` as the world model.
+
+        Sets MSE preprocessing transforms on the dataset in place, then
+        iterates episodes via ``load_episode``. Frameskip is read from
+        ``dataset.frameskip``; context size and image size are inferred from
+        the model.
+
+        Args:
+            dataset: Loaded ``swm.data`` dataset object.
+            episodes_idx: Episode indices to evaluate. If ``None``, all
+                episodes in the dataset are used.
+            start_steps: Starting raw step within each episode (parallel to
+                ``episodes_idx``). If ``None``, each episode starts at step 0.
+                Converted to effective steps via ``frameskip`` internally.
+        """
+        import torch.nn.functional as F
+        from tqdm import tqdm
+
+        from stable_worldmodel.data import column_normalizer
+
+        try:
+            from stable_pretraining import data as dt
+        except ImportError as e:
+            raise ImportError(
+                'stable_pretraining is required for prediction MSE evaluation.'
+            ) from e
+
+        if self.policy is None:
+            raise RuntimeError('No policy set.')
+
+        model = self.policy
+        device = next(model.parameters()).device
+
+        # Context size from model
+        if hasattr(model, 'predictor') and hasattr(model.predictor, 'num_frames'):
+            n_context = model.predictor.num_frames
+        elif hasattr(model, 'history_size'):
+            n_context = model.history_size
+        else:
+            raise AttributeError(
+                'Cannot infer context size from model. '
+                'Expected model.predictor.num_frames (LeWM) or model.history_size.'
+            )
+
+        # Frameskip lives on the dataset
+        frameskip = getattr(dataset, 'frameskip', 1)
+
+        # Image size from model encoder config (ViT/DINOv2 exposes config.image_size)
+        _encoder_cfg = getattr(getattr(model, 'encoder', None), 'config', None)
+        image_size = getattr(_encoder_cfg, 'image_size', 224)
+
+        # Apply MSE preprocessing transforms in place
+        keys_in_dataset = set(getattr(dataset, 'column_names', ('pixels', 'action')))
+        imagenet = dt.dataset_stats.ImageNet
+        _transforms = [
+            dt.transforms.ToImage(**imagenet, source='pixels', target='pixels'),
+            dt.transforms.Resize(image_size, source='pixels', target='pixels'),
+        ]
+        for col in keys_in_dataset:
+            if col != 'pixels' and not col.startswith('pixels_'):
+                _transforms.append(column_normalizer(dataset, col, col))
+        dataset.transform = dt.transforms.Compose(*_transforms)
+
+        if episodes_idx is None:
+            all_ep_indices = sorted(set(ep for ep, _ in dataset.clip_indices))
+            start_steps_eff = [0] * len(all_ep_indices)
+        else:
+            all_ep_indices = list(episodes_idx)
+            # Convert raw start steps to effective (frameskip-adjusted) steps
+            _raw_starts = start_steps if start_steps is not None else [0] * len(episodes_idx)
+            start_steps_eff = [s // frameskip for s in _raw_starts]
+
+        if not all_ep_indices:
+            raise RuntimeError('No episodes found in dataset.')
+
+        _CORE_KEYS = {'pixels', 'action'}
+        # Pre-collect per-episode MSE lists; None means episode was too short
+        all_mse: list[list[float] | None] = []
+
+        model.eval()
+        with torch.no_grad():
+            for ep_idx, t_start in tqdm(
+                zip(all_ep_indices, start_steps_eff),
+                total=len(all_ep_indices),
+                desc='Computing prediction MSE',
+            ):
+                ep = dataset.load_episode(ep_idx)
+
+                # pixels: (T_eff, C, H, W)  — frameskip-downsampled inside load_episode
+                # action: (T_raw, raw_action_dim) — NOT frameskipped; group manually
+                T_eff = ep['pixels'].shape[0] - t_start
+                if T_eff <= n_context:
+                    all_mse.append(None)  # keep index alignment with episodes_idx
+                    continue
+
+                raw_action_dim = ep['action'].shape[-1]
+                # Slice from t_start (effective) to end
+                actions_raw = ep['action'][t_start * frameskip : (t_start + T_eff) * frameskip]
+                actions = actions_raw.reshape(T_eff, frameskip * raw_action_dim)
+                pixels = ep['pixels'][t_start : t_start + T_eff]  # (T_eff, C, H, W)
+                extra = {
+                    k: v[t_start : t_start + T_eff] for k, v in ep.items()
+                    if k not in _CORE_KEYS and isinstance(v, torch.Tensor)
+                }
+
+                batch_pixels = pixels.unsqueeze(0)   # (1, T_eff, C, H, W)
+                batch_actions = actions.unsqueeze(0)  # (1, T_eff, action_dim)
+
+                info = {
+                    'pixels': batch_pixels[:, :n_context].unsqueeze(1).to(device),
+                    'action': batch_actions[:, :n_context].unsqueeze(1).to(device),
+                }
+                for k, v in extra.items():
+                    info[k] = v[:n_context].unsqueeze(0).unsqueeze(1).to(device)
+
+                info = model.rollout(
+                    info, batch_actions.unsqueeze(1).to(device), history_size=n_context
+                )
+                pred_emb = info['predicted_emb'][0, 0]  # (T_eff, D)
+
+                gt_batch = {
+                    'pixels': batch_pixels.to(device),
+                    'action': batch_actions.to(device),
+                }
+                for k, v in extra.items():
+                    gt_batch[k] = v.unsqueeze(0).to(device)
+                model.encode(gt_batch)
+                gt_emb = gt_batch['emb'][0]  # (T_eff, D)
+
+                step_mse = [
+                    F.mse_loss(
+                        pred_emb[t] if t < pred_emb.shape[0] else pred_emb[-1],
+                        gt_emb[t],
+                    ).item()
+                    for t in range(n_context, T_eff)
+                ]
+                all_mse.append(step_mse)
+
+        valid = [s for s in all_mse if s is not None]
+        if not valid:
+            raise RuntimeError('All episodes shorter than n_context — no MSE computed.')
+
+        # Pad to uniform length with NaN; None entries (too-short episodes) remain all NaN
+        max_len = max(len(s) for s in valid)
+        arr = np.full((len(all_mse), max_len), np.nan)
+        for i, s in enumerate(all_mse):
+            if s is not None:
+                arr[i, : len(s)] = s
+
+        steps = np.arange(1, max_len + 1)
+        return {
+            'all_mse': arr,
+            'mean': np.nanmean(arr, axis=0),
+            'std': np.nanstd(arr, axis=0),
+            'min': np.nanmin(arr, axis=0),
+            'max': np.nanmax(arr, axis=0),
+            'steps': steps,
+            'n_context': n_context,
+            'n_pred_steps': max_len,
+            'n_episodes': len(all_mse),
+        }
 
     def collect(
         self,
@@ -465,6 +663,7 @@ class World:
         callables,
         video,
         mode,
+        compute_prediction_mse: bool = False,
     ) -> dict:
         n = len(episodes_idx)
         assert n == self.num_envs
@@ -522,6 +721,14 @@ class World:
             Path(video).mkdir(parents=True, exist_ok=True)
             for env_idx, f in frames.items():
                 _save_video(Path(video) / f'env_{env_idx}.mp4', f)
+
+        if compute_prediction_mse:
+            results['prediction_mse'] = self._compute_prediction_mse(
+                dataset,
+                episodes_idx=episodes_idx,
+                start_steps=start_steps,
+            )
+
         return results
 
 
